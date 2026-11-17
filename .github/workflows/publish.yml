@@ -1,0 +1,58 @@
+name: Publish release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag
+        required: true
+        type: string
+      sha256:
+        description: Expected SHA256 of the installer
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      EXPECTED_SHA256: ${{ inputs.sha256 }}
+    steps:
+      - name: Validate staged release and download installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --json name,body,isDraft,assets > release.json
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          r=json.loads(Path('release.json').read_text())
+          assert re.fullmatch(r'v\d+\.\d+\.\d+', os.environ['RELEASE_TAG'])
+          assert re.fullmatch(r'[0-9a-f]{64}', os.environ['EXPECTED_SHA256'])
+          assert r['isDraft'], 'Only staged draft releases may be published'
+          assert [a['name'] for a in r['assets']]==['BIMRocket-Setup-'+os.environ['RELEASE_TAG'][1:]+'.msi']
+          Path('notes.md').write_text(r['body'])
+          Path('title.txt').write_text(r['name'])
+          PY
+          mkdir dist
+          gh release download "$RELEASE_TAG" --pattern '*.msi' --dir dist
+          printf '%s  %s\n' "$EXPECTED_SHA256" "dist/BIMRocket-Setup-${RELEASE_TAG#v}.msi" | sha256sum --check
+      - name: Publish from the organization repository using GitHub Actions
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release delete "$RELEASE_TAG" --yes
+          gh release create "$RELEASE_TAG" "dist/BIMRocket-Setup-${RELEASE_TAG#v}.msi" --verify-tag --title "$(cat title.txt)" --notes-file notes.md --latest
+          gh release view "$RELEASE_TAG" --json author,isDraft,isPrerelease,assets > published.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          r=json.loads(Path('published.json').read_text())
+          assert r['author']['login']=='github-actions[bot]'
+          assert not r['isDraft'] and not r['isPrerelease']
+          assert len(r['assets'])==1
+          assert r['assets'][0]['digest']=='sha256:'+os.environ['EXPECTED_SHA256']
+          PY
